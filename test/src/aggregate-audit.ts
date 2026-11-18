@@ -32,16 +32,21 @@ async function aggregateOnce(): Promise<void> {
   );
   const { aggregated, deleted } = rows[0];
   if (Number(aggregated) > 0 || Number(deleted) > 0) {
-    console.log(`[${new Date().toISOString()}] aggregated=${aggregated} deleted=${deleted}`);
+    console.log(
+      `[${new Date().toISOString()}] aggregated=${aggregated} deleted=${deleted}`,
+    );
   }
 }
 
 async function main(): Promise<void> {
   console.log(`Агрегатор запущен, интервал ${INTERVAL_MS} мс.`);
+
+  // Схему накатываем один раз при старте — дальше цикл только агрегирует.
+  await ensureSchema();
+
   while (true) {
     const started = Date.now();
     try {
-      await ensureSchema();
       await aggregateOnce();
     } catch (err) {
       console.error(`[${new Date().toISOString()}] Ошибка агрегации:`, err);

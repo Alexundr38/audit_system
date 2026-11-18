@@ -1,25 +1,37 @@
+-- 1
+INSERT INTO student_groups (code, faculty, course_year)
+VALUES ('ИВТ-21-1', 'ФИТ', 1);
 
-insert into student_groups (code, faculty, course_year)
-values ('3364', 'fcti', 4);
+-- 2
+INSERT INTO majors (code, title, budget_places)
+VALUES ('09.03.04', 'Программная инженерия', 50);
 
-insert into students (first_name, last_name, middle_name, birth_date, email, group_id)
-values ('aaa', 'bbssb', 'ccddsdc', '2006-10-16', 'addda@aaa.aaa', 1);
+-- 3
+INSERT INTO departments (name, head_name)
+VALUES ('Кафедра ИВТ', 'Иванов И.И.');
 
-insert into students (first_name, last_name, middle_name, birth_date, email, group_id)
-values ('a2aa', 'bbb', 'ccc', '2006-10-16', 'ada@aaa.aaa', 1);
-
-update students
-set first_name = 'dkjdsjds'
-where first_name = 'aaa';
-
-delete from students where first_name = 'a2aa';
-
-UPDATE students
-SET first_name = 'Иван', email = 'ivan@example.com'
-WHERE id = 1;
+-- 4
+INSERT INTO courses (title, code, credits, department_id)
+VALUES ('Базы данных', 'DB-101', 4, 1);
 
 
-SELECT id, operation_id, changes
-FROM audit_log_aggregated
-ORDER BY id DESC
-LIMIT 3;
+-- END;
+BEGIN;
+
+INSERT INTO students (first_name, last_name, middle_name, email, group_id)
+VALUES ('Иван', 'Петров', 'Сергеевич', 'аsfgffdвыыввыsffаыа@eапвафаle.com', 1);  -- id=1
+
+INSERT INTO gradebooks (student_id, book_number)
+VALUES (1, 'ЗК-08');                                             -- id=1
+
+INSERT INTO gradebook_entries (gradebook_id, subject, grade, semester)
+VALUES (1, 'Математика', 5, 1);                                   -- id=1
+
+INSERT INTO student_documents (student_id, doc_type, doc_number, issued_by)
+VALUES (1, 'passport', '4512 143456', 'ОВД');                     -- id=1
+
+UPDATE gradebook_entries
+SET subject = 'выывыввы'
+where subject = 'Математика';
+
+COMMIT;

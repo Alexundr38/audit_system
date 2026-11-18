@@ -1,5 +1,6 @@
 import "dotenv/config";
 import pg from "pg";
+import { setupAudit } from "./setup-audit.js";
 
 const { Pool } = pg;
 
@@ -10,6 +11,8 @@ const DATABASE_URL =
 const pool = new Pool({ connectionString: DATABASE_URL });
 
 async function main(): Promise<void> {
+  await setupAudit();
+
   const client = await pool.connect();
   try {
     console.log("Подключение к PostgreSQL установлено.");
@@ -26,7 +29,9 @@ async function main(): Promise<void> {
       "Привет из TypeScript!",
     ]);
 
-    const { rows } = await client.query("SELECT * FROM messages ORDER BY id DESC LIMIT 5");
+    const { rows } = await client.query(
+      "SELECT * FROM messages ORDER BY id DESC LIMIT 5",
+    );
     console.log("Последние записи:", rows);
 
     await pool.end();

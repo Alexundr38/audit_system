@@ -1,15 +1,90 @@
 {
-  "tables": [
-    {
-      "table": "students"
-    },
-    {
-      "table": "gradebooks",
-      "exclude": ["created_at"]
-    },
-    {
-      "table": "teachers",
-      "fields": ["first_name", "last_name", "email", "department_id"]
+  "exclude": ["created_at", "updated_at"],
+
+  "students_cluster": {
+    "students": {
+      "pk_key": ["id"],
+      "tables": {
+        "gradebooks": {
+          "pk_key": ["id"],
+          "fk_key": ["student_id"],
+          "exclude": ["status"],
+          "tables": {
+            "gradebook_entries": {
+              "pk_key": ["id"],
+              "fk_key": ["gradebook_id"]
+            }
+          }
+        },
+        "student_documents": {
+          "pk_key": ["id"],
+          "fk_key": ["student_id"],
+          "exclude": ["doc_number"]
+        }
+      }
     }
-  ]
+  },
+
+  "teachers_cluster": {
+    "teachers": {
+      "pk_key": ["id"],
+      "tables": {
+        "course_assignments": {
+          "pk_key": ["id"],
+          "fk_key": ["teacher_id"]
+        },
+        "teacher_documents": {
+          "pk_key": ["id"],
+          "fk_key": ["teacher_id"],
+          "exclude": ["doc_number"]
+        }
+      }
+    }
+  },
+
+  "applicants_cluster": {
+    "applicants": {
+      "pk_key": ["id"],
+      "tables": {
+        "applications": {
+          "pk_key": ["id"],
+          "fk_key": ["applicant_id"],
+          "tables": {
+            "application_documents": {
+              "pk_key": ["id"],
+              "fk_key": ["application_id"]
+            }
+          }
+        },
+        "applicant_exam_results": {
+          "pk_key": ["id"],
+          "fk_key": ["applicant_id"]
+        }
+      }
+    }
+  },
+
+  "departments_cluster": {
+    "departments": {
+      "pk_key": ["id"],
+      "tables": {
+        "courses": {
+          "pk_key": ["id"],
+          "fk_key": ["department_id"]
+        }
+      }
+    }
+  },
+
+  "student_groups_cluster": {
+    "student_groups": {
+      "pk_key": ["id"]
+    }
+  },
+
+  "majors_cluster": {
+    "majors": {
+      "pk_key": ["id"]
+    }
+  }
 }
