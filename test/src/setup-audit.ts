@@ -158,7 +158,6 @@ function resolveConfig(config: AuditConfig): ResolvedTable[] {
   for (const [clusterName, clusterValue] of Object.entries(config)) {
     if (clusterName === "exclude") continue;
 
-    // Имя кластера подставляется в SQL как строковый литерал — валидируем.
     assertIdentifier(clusterName, "имя кластера");
 
     if (

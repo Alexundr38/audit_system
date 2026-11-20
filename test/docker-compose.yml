@@ -21,7 +21,7 @@ services:
   app:
     build: .
     container_name: ${PROJECT_NAME}-app
-    restart: unless-stopped
+    restart: "no"
     volumes:
       - ./db:/app/db:ro
     environment:
