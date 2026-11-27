@@ -28,7 +28,7 @@ async function ensureSchema(): Promise<void> {
 
 async function aggregateOnce(): Promise<void> {
   const { rows } = await pool.query<{ aggregated: string; deleted: string }>(
-    "SELECT * FROM aggregate_audit_log()",
+    "SELECT * FROM audit.aggregate_audit_log()",
   );
   const { aggregated, deleted } = rows[0];
   if (Number(aggregated) > 0 || Number(deleted) > 0) {
@@ -39,8 +39,9 @@ async function aggregateOnce(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  console.log(`Агрегатор запущен, интервал ${INTERVAL_MS} мс.`);
+  console.log(`Aggregator started, interval ${INTERVAL_MS} ms.`);
 
+  // Apply schema once at startup; the loop only aggregates afterwards.
   await ensureSchema();
 
   while (true) {
@@ -48,7 +49,7 @@ async function main(): Promise<void> {
     try {
       await aggregateOnce();
     } catch (err) {
-      console.error(`[${new Date().toISOString()}] Ошибка агрегации:`, err);
+      console.error(`[${new Date().toISOString()}] Aggregation error:`, err);
     }
     const elapsed = Date.now() - started;
     await sleep(Math.max(0, INTERVAL_MS - elapsed));
@@ -57,7 +58,7 @@ async function main(): Promise<void> {
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, async () => {
-    console.log(`Получен ${sig}, останавливаюсь.`);
+    console.log(`Received ${sig}, shutting down.`);
     await pool.end();
     process.exit(0);
   });
