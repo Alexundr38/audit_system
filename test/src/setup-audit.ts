@@ -13,8 +13,9 @@ const DATABASE_URL =
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB_DIR = path.resolve(__dirname, "..", "db");
 
-// Only safe SQL identifiers are allowed (prevents SQL injection via config).
 const IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/;
+
+const DEFAULT_SOURCE_SCHEMA = process.env.AUDIT_SOURCE_SCHEMA ?? "public";
 
 // ---------- Config types ----------
 
@@ -29,14 +30,21 @@ interface AuditConfig {
   [clusterOrKey: string]: unknown;
 }
 
-interface ChainLink {
+
+interface QualifiedName {
+  schema: string;
   table: string;
+  full: string;
+}
+
+interface ChainLink {
+  table: QualifiedName;
   pkKeys: string[];
-  fkKeys: string[]; // empty for level 1
+  fkKeys: string[];
 }
 
 interface ResolvedTable {
-  table: string;
+  table: QualifiedName;
   clusterName: string;
   pkKeys: string[];
   fields?: string[];
@@ -44,10 +52,8 @@ interface ResolvedTable {
   chain: ChainLink[];
 }
 
-// Schema loaded from pg_catalog.
 interface DbSchema {
   pks: Map<string, string[]>;
-  // child -> parent -> [fk_columns]
   fks: Map<string, Map<string, string[]>>;
 }
 
@@ -57,6 +63,25 @@ function assertIdentifier(name: string, label: string): void {
   if (!IDENTIFIER_RE.test(name)) {
     throw new Error(`Invalid ${label} "${name}"`);
   }
+}
+
+function parseQualifiedName(raw: string, defaultSchema: string): QualifiedName {
+  const parts = raw.split(".");
+  if (parts.length === 1) {
+    const table = parts[0];
+    assertIdentifier(table, "table name");
+    assertIdentifier(defaultSchema, "default schema");
+    return { schema: defaultSchema, table, full: `${defaultSchema}.${table}` };
+  }
+  if (parts.length === 2) {
+    const [schema, table] = parts;
+    assertIdentifier(schema, "schema name");
+    assertIdentifier(table, "table name");
+    return { schema, table, full: `${schema}.${table}` };
+  }
+  throw new Error(
+    `Invalid qualified table name "${raw}" (expected "table" or "schema.table")`,
+  );
 }
 
 function arrayLiteral(fields: string[] | undefined): string {
@@ -79,15 +104,19 @@ function normalizeTables(tables: unknown): Record<string, TableRule> {
 
 // ---------- Collect table names from config ----------
 
-function collectTableNames(config: AuditConfig): string[] {
-  const names = new Set<string>();
+function collectTableNames(
+  config: AuditConfig,
+  defaultSchema: string,
+): QualifiedName[] {
+  const names = new Map<string, QualifiedName>();
 
-  const walk = (rule: TableRule): void => {
+  const walk = (rule: TableRule, currentSchema: string): void => {
     for (const [childName, childRule] of Object.entries(
       normalizeTables(rule.tables),
     )) {
-      names.add(childName);
-      walk(childRule);
+      const qn = parseQualifiedName(childName, currentSchema);
+      names.set(qn.full, qn);
+      walk(childRule, qn.schema);
     }
   };
 
@@ -96,66 +125,85 @@ function collectTableNames(config: AuditConfig): string[] {
     const cluster = value as Record<string, unknown>;
     for (const [tableName, tableValue] of Object.entries(cluster)) {
       if (tableName === "exclude") continue;
-      names.add(tableName);
-      walk(tableValue as TableRule);
+      const qn = parseQualifiedName(tableName, defaultSchema);
+      names.set(qn.full, qn);
+      walk(tableValue as TableRule, qn.schema);
     }
   }
 
-  return [...names];
+  return [...names.values()];
 }
 
 // ---------- Load PK/FK from pg_catalog ----------
 
-async function loadSchema(pool: pg.Pool, tables: string[]): Promise<DbSchema> {
+async function loadSchema(
+  pool: pg.Pool,
+  tables: QualifiedName[],
+): Promise<DbSchema> {
   if (tables.length === 0) {
     return { pks: new Map(), fks: new Map() };
   }
 
-  // 1. PRIMARY KEY columns, ordered by indkey (important for composite PKs).
+  const schemas = tables.map((t) => t.schema);
+  const tableNames = tables.map((t) => t.table);
+
+  // 1. PRIMARY KEY columns, ordered by indkey
   const pkRes = await pool.query<{
+    schema_name: string;
     table_name: string;
     column_name: string;
     position: number;
   }>(
     `
+    WITH wanted AS (
+      SELECT s AS schema_name, t AS table_name
+      FROM unnest($1::text[], $2::text[]) AS u(s, t)
+    )
     SELECT
+      n.nspname::text AS schema_name,
       t.relname::text AS table_name,
       a.attname::text AS column_name,
       ord.n           AS position
     FROM pg_index i
     JOIN pg_class      t ON t.oid = i.indrelid
     JOIN pg_namespace  n ON n.oid = t.relnamespace
+    JOIN wanted        w
+      ON w.schema_name = n.nspname::text
+     AND w.table_name  = t.relname::text
     JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS ord(attnum, n) ON true
     JOIN pg_attribute  a ON a.attrelid = i.indrelid AND a.attnum = ord.attnum
     WHERE i.indisprimary
-      AND n.nspname = 'public'
-      AND t.relname = ANY($1::text[])
-    ORDER BY t.relname, ord.n
+    ORDER BY n.nspname, t.relname, ord.n
     `,
-    [tables],
+    [schemas, tableNames],
   );
 
   const pks = new Map<string, string[]>();
   for (const r of pkRes.rows) {
-    if (!pks.has(r.table_name)) pks.set(r.table_name, []);
-    pks.get(r.table_name)!.push(r.column_name);
+    const full = `${r.schema_name}.${r.table_name}`;
+    if (!pks.has(full)) pks.set(full, []);
+    pks.get(full)!.push(r.column_name);
   }
 
-  // 2. FOREIGN KEYs. unnest(conkey, confkey) WITH ORDINALITY gives a
-  //    consistent child/parent column order.
-  //    Casting to text is required: attname/relname/conname are of type
-  //    `name`, and array_agg(...) over them returns name[], which pg-node
-  //    does not parse into a JS array (returns the raw string instead).
+  // 2. FOREIGN KEYs where the CHILD is one of the configured tables.
   const fkRes = await pool.query<{
+    child_schema: string;
     child_table: string;
+    parent_schema: string;
     parent_table: string;
     constraint_name: string;
     fk_columns: string[];
     parent_columns: string[];
   }>(
     `
+    WITH wanted AS (
+      SELECT s AS schema_name, t AS table_name
+      FROM unnest($1::text[], $2::text[]) AS u(s, t)
+    )
     SELECT
+      sn.nspname::text  AS child_schema,
       src.relname::text AS child_table,
+      rn.nspname::text  AS parent_schema,
       ref.relname::text AS parent_table,
       con.conname::text AS constraint_name,
       array_agg(sa.attname::text ORDER BY ord.n) AS fk_columns,
@@ -165,42 +213,45 @@ async function loadSchema(pool: pg.Pool, tables: string[]): Promise<DbSchema> {
     JOIN pg_class      ref ON ref.oid = con.confrelid
     JOIN pg_namespace  sn  ON sn.oid  = src.relnamespace
     JOIN pg_namespace  rn  ON rn.oid  = ref.relnamespace
+    JOIN wanted        w
+      ON w.schema_name = sn.nspname::text
+     AND w.table_name  = src.relname::text
     JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY
          AS ord(child_attnum, parent_attnum, n) ON true
     JOIN pg_attribute  sa  ON sa.attrelid = con.conrelid  AND sa.attnum = ord.child_attnum
     JOIN pg_attribute  pa  ON pa.attrelid = con.confrelid AND pa.attnum = ord.parent_attnum
     WHERE con.contype = 'f'
-      AND sn.nspname = 'public'
-      AND rn.nspname = 'public'
-      AND src.relname = ANY($1::text[])
-    GROUP BY src.relname, ref.relname, con.conname
+    GROUP BY sn.nspname, src.relname, rn.nspname, ref.relname, con.conname
     `,
-    [tables],
+    [schemas, tableNames],
   );
 
   const fks = new Map<string, Map<string, string[]>>();
   for (const r of fkRes.rows) {
-    if (!fks.has(r.child_table)) fks.set(r.child_table, new Map());
-    const childMap = fks.get(r.child_table)!;
+    const childFull = `${r.child_schema}.${r.child_table}`;
+    const parentFull = `${r.parent_schema}.${r.parent_table}`;
 
-    if (childMap.has(r.parent_table)) {
+    if (!fks.has(childFull)) fks.set(childFull, new Map());
+    const childMap = fks.get(childFull)!;
+
+    if (childMap.has(parentFull)) {
       throw new Error(
-        `Ambiguous relation: table "${r.child_table}" has more than one FK ` +
-          `to "${r.parent_table}". The audit cannot choose which one to use ` +
+        `Ambiguous relation: table "${childFull}" has more than one FK ` +
+          `to "${parentFull}". The audit cannot choose which one to use ` +
           `for cluster_row_key resolution. Split the tables into different ` +
           `clusters or remove the redundant FK.`,
       );
     }
 
     // FK must reference the parent's PRIMARY KEY (same columns, same order).
-    const parentPk = pks.get(r.parent_table);
+    const parentPk = pks.get(parentFull);
     if (parentPk) {
       const matches =
         parentPk.length === r.parent_columns.length &&
         parentPk.every((c, i) => c === r.parent_columns[i]);
       if (!matches) {
         throw new Error(
-          `FK "${r.constraint_name}" from "${r.child_table}" to "${r.parent_table}" ` +
+          `FK "${r.constraint_name}" from "${childFull}" to "${parentFull}" ` +
             `references (${r.parent_columns.join(", ")}), which does not match ` +
             `the parent PRIMARY KEY (${parentPk.join(", ")}). The audit supports ` +
             `only FKs that point to the whole PRIMARY KEY in the same order.`,
@@ -208,7 +259,7 @@ async function loadSchema(pool: pg.Pool, tables: string[]): Promise<DbSchema> {
       }
     }
 
-    childMap.set(r.parent_table, r.fk_columns);
+    childMap.set(parentFull, r.fk_columns);
   }
 
   return { pks, fks };
@@ -217,20 +268,21 @@ async function loadSchema(pool: pg.Pool, tables: string[]): Promise<DbSchema> {
 // ---------- Flatten config into a list of tables ----------
 
 function collectTables(
-  tableName: string,
+  qn: QualifiedName,
   rule: TableRule,
   clusterName: string,
   parentChain: ChainLink[],
   inheritedExclude: string[],
   schema: DbSchema,
 ): ResolvedTable[] {
-  assertIdentifier(tableName, "table name");
+  assertIdentifier(qn.schema, "schema name");
+  assertIdentifier(qn.table, "table name");
 
   // PK - always from the DB.
-  const pkKeys = schema.pks.get(tableName);
+  const pkKeys = schema.pks.get(qn.full);
   if (!pkKeys || pkKeys.length === 0) {
     throw new Error(
-      `Table "${tableName}": no PRIMARY KEY in the DB. ` +
+      `Table "${qn.full}": no PRIMARY KEY in the DB. ` +
         `The audit requires every table from audit-config.json to have a PK.`,
     );
   }
@@ -240,12 +292,12 @@ function collectTables(
   const parent = parentChain[parentChain.length - 1];
   let fkKeys: string[];
   if (parent) {
-    const fromDb = schema.fks.get(tableName)?.get(parent.table);
+    const fromDb = schema.fks.get(qn.full)?.get(parent.table.full);
     if (!fromDb || fromDb.length === 0) {
       throw new Error(
-        `Table "${tableName}": no FK to the parent "${parent.table}" in the DB. ` +
+        `Table "${qn.full}": no FK to the parent "${parent.table.full}" in the DB. ` +
           `Check the hierarchy in audit-config.json - the parent must be the ` +
-          `table that "${tableName}" actually references via a FOREIGN KEY.`,
+          `table that "${qn.full}" actually references via a FOREIGN KEY.`,
       );
     }
     fkKeys = fromDb;
@@ -257,8 +309,8 @@ function collectTables(
   if (fkKeys.length > 0 && parent) {
     if (fkKeys.length !== parent.pkKeys.length) {
       throw new Error(
-        `Table "${tableName}": FK references ${fkKeys.length} columns, but the ` +
-          `parent "${parent.table}" PK has ${parent.pkKeys.length}. ` +
+        `Table "${qn.full}": FK references ${fkKeys.length} columns, but the ` +
+          `parent "${parent.table.full}" PK has ${parent.pkKeys.length}. ` +
           `Such a relation is not supported (FK must point to the whole PK).`,
       );
     }
@@ -275,18 +327,18 @@ function collectTables(
     mergedFields = rule.fields.filter((f) => !mergedExclude.includes(f));
     if (mergedFields.length === 0) {
       throw new Error(
-        `Table "${tableName}": all fields from 'fields' are excluded by 'exclude'`,
+        `Table "${qn.full}": all fields from 'fields' are excluded by 'exclude'`,
       );
     }
   }
 
   const currentChain: ChainLink[] = [
     ...parentChain,
-    { table: tableName, pkKeys, fkKeys },
+    { table: qn, pkKeys, fkKeys },
   ];
 
   const resolved: ResolvedTable = {
-    table: tableName,
+    table: qn,
     clusterName,
     pkKeys,
     fields: mergedFields,
@@ -299,9 +351,10 @@ function collectTables(
   for (const [childName, childRule] of Object.entries(
     normalizeTables(rule.tables),
   )) {
+    const childQn = parseQualifiedName(childName, qn.schema);
     result.push(
       ...collectTables(
-        childName,
+        childQn,
         childRule,
         clusterName,
         currentChain,
@@ -314,7 +367,11 @@ function collectTables(
   return result;
 }
 
-function resolveConfig(config: AuditConfig, schema: DbSchema): ResolvedTable[] {
+function resolveConfig(
+  config: AuditConfig,
+  schema: DbSchema,
+  defaultSchema: string,
+): ResolvedTable[] {
   const globalExclude = (config.exclude ?? []) as string[];
   globalExclude.forEach((k) => assertIdentifier(k, "exclude (global)"));
 
@@ -343,9 +400,10 @@ function resolveConfig(config: AuditConfig, schema: DbSchema): ResolvedTable[] {
 
     for (const [tableName, tableValue] of Object.entries(cluster)) {
       if (tableName === "exclude") continue;
+      const qn = parseQualifiedName(tableName, defaultSchema);
       result.push(
         ...collectTables(
-          tableName,
+          qn,
           tableValue as TableRule,
           clusterName,
           [],
@@ -383,7 +441,7 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
 
   const l1 = chain[0];
   const clusterKeyExpr = `jsonb_build_object(${l1.pkKeys
-    .map((k) => `'${k}', ${l1.table}.${k}`)
+    .map((k) => `'${k}', ${l1.table.full}.${k}`)
     .join(", ")})`;
 
   const joins: string[] = [];
@@ -392,10 +450,11 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
     const child = chain[i];
     const conditions = child.fkKeys
       .map(
-        (fk, j) => `${child.table}.${fk} = ${parent.table}.${parent.pkKeys[j]}`,
+        (fk, j) =>
+          `${child.table.full}.${fk} = ${parent.table.full}.${parent.pkKeys[j]}`,
       )
       .join(" AND ");
-    joins.push(`JOIN ${child.table} ON ${conditions}`);
+    joins.push(`JOIN ${child.table.full} ON ${conditions}`);
   }
 
   const lastParent = chain[chain.length - 2];
@@ -405,7 +464,7 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
     current.fkKeys
       .map(
         (fk, j) =>
-          `${lastParent.table}.${lastParent.pkKeys[j]}::text = ${dataRef} ->> '${fk}'`,
+          `${lastParent.table.full}.${lastParent.pkKeys[j]}::text = ${dataRef} ->> '${fk}'`,
       )
       .join(" AND ");
 
@@ -416,12 +475,12 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
     CASE
         WHEN new_data ?& ARRAY[${fkArr}] THEN
             (SELECT ${clusterKeyExpr}
-             FROM ${l1.table}
+             FROM ${l1.table.full}
              ${joinsSQL}
              WHERE ${whereFrom("new_data")})
         WHEN old_data ?& ARRAY[${fkArr}] THEN
             (SELECT ${clusterKeyExpr}
-             FROM ${l1.table}
+             FROM ${l1.table.full}
              ${joinsSQL}
              WHERE ${whereFrom("old_data")})
         ELSE NULL
@@ -432,18 +491,19 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
 function buildTriggerFunction(resolved: ResolvedTable): string {
   const { table, clusterName, pkKeys, fields, exclude, chain } = resolved;
 
+  const funcName = `audit_trigger_${table.schema}_${table.table}`;
+
   const includeArr = arrayLiteral(fields);
   const excludeArr = arrayLiteral(exclude);
   const pkArr = pkKeys.map((k) => `'${k}'`).join(", ");
   const clusterSQL = buildClusterRowKeySQL(chain);
 
-  // The trigger function is created in the "audit" schema.
-  // search_path is pinned so all unqualified names resolve predictably.
+  // The trigger function lives in the "audit" schema.
   return `
-CREATE OR REPLACE FUNCTION audit.audit_trigger_${table}()
+CREATE OR REPLACE FUNCTION audit.${funcName}()
 RETURNS TRIGGER
 LANGUAGE plpgsql
-SET search_path = public, audit, pg_temp
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 DECLARE
     op_id           BIGINT;
@@ -494,7 +554,7 @@ BEGIN
             row_key,
             cluster_row_key,
             '${clusterName}',
-            TG_TABLE_NAME,
+            '${table.full}',
             TG_OP::audit.audit_operation,
             now(),
             j.col_name,
@@ -509,17 +569,23 @@ $fn$;
 `;
 }
 
-function buildTrigger(tableName: string): string {
-  return `DROP TRIGGER IF EXISTS trg_audit_${tableName} ON ${tableName};
-CREATE TRIGGER trg_audit_${tableName}
-AFTER INSERT OR UPDATE OR DELETE ON ${tableName}
-FOR EACH ROW EXECUTE FUNCTION audit.audit_trigger_${tableName}();`;
+function buildTrigger(qn: QualifiedName): string {
+  const funcName = `audit_trigger_${qn.schema}_${qn.table}`;
+  const trgName = `trg_audit_${qn.schema}_${qn.table}`;
+  // Old (pre-schema) trigger name - drop it if it still exists,
+  // otherwise both triggers would fire and double-audit.
+  const legacyTrgName = `trg_audit_${qn.table}`;
+  return `DROP TRIGGER IF EXISTS ${legacyTrgName} ON ${qn.full};
+DROP TRIGGER IF EXISTS ${trgName} ON ${qn.full};
+CREATE TRIGGER ${trgName}
+AFTER INSERT OR UPDATE OR DELETE ON ${qn.full}
+FOR EACH ROW EXECUTE FUNCTION audit.${funcName}();`;
 }
 
 function describeMode(r: ResolvedTable): string {
   const parts: string[] = [];
   parts.push(`cluster=${r.clusterName}`);
-  parts.push(`chain=${r.chain.map((c) => c.table).join(" -> ")}`);
+  parts.push(`chain=${r.chain.map((c) => c.table.full).join(" -> ")}`);
   parts.push(`pk=[${r.pkKeys.join(",")}]`);
   if (r.chain.length > 1) {
     parts.push(`fk=[${r.chain[r.chain.length - 1].fkKeys.join(",")}]`);
@@ -538,7 +604,9 @@ async function main(): Promise<void> {
     fs.readFileSync(configPath, "utf8"),
   );
 
-  const tableNames = collectTableNames(config);
+  console.log(`Default source schema: ${DEFAULT_SOURCE_SCHEMA}`);
+
+  const tableNames = collectTableNames(config, DEFAULT_SOURCE_SCHEMA);
   console.log(`Tables in config: ${tableNames.length}`);
 
   const pool = new Pool({ connectionString: DATABASE_URL });
@@ -550,7 +618,7 @@ async function main(): Promise<void> {
       `Schema loaded: PK for ${schema.pks.size} tables, FK for ${schema.fks.size}`,
     );
 
-    const resolved = resolveConfig(config, schema);
+    const resolved = resolveConfig(config, schema, DEFAULT_SOURCE_SCHEMA);
 
     const auditSql = fs.readFileSync(
       path.join(DB_DIR, "audit-log.sql"),
@@ -562,7 +630,7 @@ async function main(): Promise<void> {
     for (const r of resolved) {
       await pool.query(buildTriggerFunction(r));
       await pool.query(buildTrigger(r.table));
-      console.log(`Trigger installed on ${r.table} (${describeMode(r)})`);
+      console.log(`Trigger installed on ${r.table.full} (${describeMode(r)})`);
     }
 
     console.log("Done. Audit enabled.");
