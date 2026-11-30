@@ -1,0 +1,55 @@
+{
+  "name": "postgres-audit-kit",
+  "version": "1.0.0",
+  "description": "PostgreSQL audit logging toolkit with trigger-based change tracking",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "audit-setup": "./dist/cli/setup.js",
+    "audit-aggregate": "./dist/cli/aggregate.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "copy-sql": "mkdir -p dist/sql && cp src/sql/*.sql dist/sql/",
+    "make-executable": "chmod +x dist/cli/*.js",
+    "build": "tsc && npm run copy-sql && npm run make-executable",
+    "prepublishOnly": "npm run build",
+    "test": "docker-compose up -d db && sleep 3 && npm run build && npm run test:setup && npm run test:aggregate",
+    "test:setup": "node dist/cli/setup.js --config ./test-config.json --database-url postgres://test:test@localhost:5432/test",
+    "test:aggregate": "timeout 5 node dist/cli/aggregate.js --database-url postgres://test:test@localhost:5432/test --interval 1000 || true"
+  },
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "audit",
+    "logging",
+    "trigger",
+    "database",
+    "change-tracking"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.5",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

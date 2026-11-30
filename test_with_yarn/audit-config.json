@@ -1,0 +1,55 @@
+{
+  "exclude": ["created_at", "updated_at"],
+
+  "students_cluster": {
+    "students": {
+      "tables": {
+        "gradebooks": {
+          "exclude": ["status"],
+          "tables": { "gradebook_entries": {} }
+        },
+        "student_documents": { "exclude": ["doc_number"] }
+      }
+    }
+  },
+
+  "teachers_cluster": {
+    "teachers": {
+      "tables": {
+        "course_assignments": {},
+        "teacher_documents": { "exclude": ["doc_number"] }
+      }
+    }
+  },
+
+  "applicants_cluster": {
+    "applicants": {
+      "tables": {
+        "applications": {
+          "tables": { "application_documents": {} }
+        },
+        "applicant_exam_results": {}
+      }
+    }
+  },
+
+  "departments_cluster": {
+    "departments": { "tables": { "courses": {} } }
+  },
+
+  "student_groups_cluster": { "student_groups": {} },
+
+  "majors_cluster": { "majors": {} },
+
+  "academic_cluster": {
+    "academic_periods": {
+      "tables": {
+        "course_offerings": {
+          "tables": {
+            "course_grades": {}
+          }
+        }
+      }
+    }
+  }
+}

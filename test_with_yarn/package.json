@@ -1,0 +1,23 @@
+{
+  "name": "ts-postgres-yarn-template",
+  "version": "1.0.0",
+  "description": "Тест бд с аудитом через yarn",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "pg": "^8.13.1",
+    "postgres-audit-kit": "file:./packages/postgres-audit-kit-1.0.0.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
