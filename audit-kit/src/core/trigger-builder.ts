@@ -1,16 +1,24 @@
 import type { ChainLink, QualifiedName, ResolvedTable } from "./types.js";
+import {
+  auditFunctionName,
+  auditTriggerName,
+  legacyAuditTriggerName,
+  quoteIdentifier,
+  quoteLiteral,
+  quoteQualifiedName,
+} from "./identifiers.js";
 
-const IDENTIFIER_RE = /^[a-z_][a-z0-9_]*$/;
+function tableIdentifier(table: QualifiedName): string {
+  return quoteQualifiedName(table.schema, table.table);
+}
 
-function assertIdentifier(name: string, label: string): void {
-  if (!IDENTIFIER_RE.test(name)) {
-    throw new Error(`Invalid ${label} "${name}"`);
-  }
+function columnIdentifier(table: QualifiedName, column: string): string {
+  return `${tableIdentifier(table)}.${quoteIdentifier(column, "column name")}`;
 }
 
 function arrayLiteral(fields: string[] | undefined): string {
   if (!fields || fields.length === 0) return "NULL";
-  return `ARRAY[${fields.map((f) => `'${f}'`).join(", ")}]`;
+  return `ARRAY[${fields.map(quoteLiteral).join(", ")}]`;
 }
 
 function buildRowKeyExpr(
@@ -18,7 +26,7 @@ function buildRowKeyExpr(
   dataRef: "new_data" | "old_data"
 ): string {
   return `jsonb_build_object(${pkKeys
-    .map((k) => `'${k}', ${dataRef} -> '${k}'`)
+    .map((k) => `${quoteLiteral(k)}, ${dataRef} -> ${quoteLiteral(k)}`)
     .join(", ")})`;
 }
 
@@ -30,7 +38,7 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
 
   const l1 = chain[0];
   const clusterKeyExpr = `jsonb_build_object(${l1.pkKeys
-    .map((k) => `'${k}', ${l1.table.full}.${k}`)
+    .map((k) => `${quoteLiteral(k)}, ${columnIdentifier(l1.table, k)}`)
     .join(", ")})`;
 
   const joins: string[] = [];
@@ -40,10 +48,10 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
     const conditions = child.fkKeys
       .map(
         (fk, j) =>
-          `${child.table.full}.${fk} = ${parent.table.full}.${parent.pkKeys[j]}`
+          `${columnIdentifier(child.table, fk)} = ${columnIdentifier(parent.table, parent.pkKeys[j])}`
       )
       .join(" AND ");
-    joins.push(`JOIN ${child.table.full} ON ${conditions}`);
+    joins.push(`JOIN ${tableIdentifier(child.table)} ON ${conditions}`);
   }
 
   const lastParent = chain[chain.length - 2];
@@ -53,23 +61,23 @@ function buildClusterRowKeySQL(chain: ChainLink[]): string {
     current.fkKeys
       .map(
         (fk, j) =>
-          `${lastParent.table.full}.${lastParent.pkKeys[j]}::text = ${dataRef} ->> '${fk}'`
+          `${columnIdentifier(lastParent.table, lastParent.pkKeys[j])}::text = ${dataRef} ->> ${quoteLiteral(fk)}`
       )
       .join(" AND ");
 
-  const fkArr = current.fkKeys.map((k) => `'${k}'`).join(", ");
+  const fkArr = current.fkKeys.map(quoteLiteral).join(", ");
   const joinsSQL = joins.join("\n             ");
 
   return `(
     CASE
         WHEN new_data ?& ARRAY[${fkArr}] THEN
             (SELECT ${clusterKeyExpr}
-             FROM ${l1.table.full}
+             FROM ${tableIdentifier(l1.table)}
              ${joinsSQL}
              WHERE ${whereFrom("new_data")})
         WHEN old_data ?& ARRAY[${fkArr}] THEN
             (SELECT ${clusterKeyExpr}
-             FROM ${l1.table.full}
+             FROM ${tableIdentifier(l1.table)}
              ${joinsSQL}
              WHERE ${whereFrom("old_data")})
         ELSE NULL
@@ -83,15 +91,19 @@ export function buildTriggerFunction(
 ): string {
   const { table, clusterName, pkKeys, fields, exclude, chain } = resolved;
 
-  const funcName = `audit_trigger_${table.schema}_${table.table}`;
+  const funcName = quoteQualifiedName(
+    auditSchema,
+    auditFunctionName(table.schema, table.table)
+  );
+  const auditLog = quoteQualifiedName(auditSchema, "audit_log");
 
   const includeArr = arrayLiteral(fields);
   const excludeArr = arrayLiteral(exclude);
-  const pkArr = pkKeys.map((k) => `'${k}'`).join(", ");
+  const pkArr = pkKeys.map(quoteLiteral).join(", ");
   const clusterSQL = buildClusterRowKeySQL(chain);
 
   return `
-CREATE OR REPLACE FUNCTION ${auditSchema}.${funcName}()
+CREATE OR REPLACE FUNCTION ${funcName}()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SET search_path = pg_catalog, pg_temp
@@ -109,7 +121,7 @@ BEGIN
     IF TG_OP IN ('INSERT', 'UPDATE') THEN new_data := to_jsonb(NEW); END IF;
     IF TG_OP IN ('UPDATE', 'DELETE') THEN old_data := to_jsonb(OLD); END IF;
 
-    op_id := nextval('${auditSchema}.audit_log_operation_id_seq');
+    op_id := nextval('${quoteIdentifier(auditSchema, "audit schema")}."audit_log_operation_id_seq"');
 
     IF new_data ?& ARRAY[${pkArr}] THEN
         row_key := ${buildRowKeyExpr(pkKeys, "new_data")};
@@ -134,17 +146,16 @@ BEGIN
             CONTINUE;
         END IF;
 
-        INSERT INTO ${auditSchema}.audit_log (
+        INSERT INTO ${auditLog} (
             operation_id, transaction_id, row_key, cluster_row_key, cluster_name,
-            table_name, operation, "timestamp", column_name, old_value, new_value
+            table_name, "timestamp", column_name, old_value, new_value
         ) VALUES (
             op_id,
             pg_current_xact_id()::text::bigint,
             row_key,
             cluster_row_key,
-            '${clusterName}',
-            '${table.full}',
-            TG_OP::${auditSchema}.audit_operation,
+            ${quoteLiteral(clusterName)},
+            ${quoteLiteral(table.full)},
             now(),
             j.col_name,
             j.old_val,
@@ -159,15 +170,19 @@ $fn$;
 }
 
 export function buildTrigger(qn: QualifiedName, auditSchema: string): string {
-  const funcName = `audit_trigger_${qn.schema}_${qn.table}`;
-  const trgName = `trg_audit_${qn.schema}_${qn.table}`;
-  const legacyTrgName = `trg_audit_${qn.table}`;
+  const funcName = quoteQualifiedName(
+    auditSchema,
+    auditFunctionName(qn.schema, qn.table)
+  );
+  const trgName = quoteIdentifier(auditTriggerName(qn.schema, qn.table));
+  const legacyTrgName = quoteIdentifier(legacyAuditTriggerName(qn.table));
+  const table = tableIdentifier(qn);
 
-  return `DROP TRIGGER IF EXISTS ${legacyTrgName} ON ${qn.full};
-DROP TRIGGER IF EXISTS ${trgName} ON ${qn.full};
+  return `DROP TRIGGER IF EXISTS ${legacyTrgName} ON ${table};
+DROP TRIGGER IF EXISTS ${trgName} ON ${table};
 CREATE TRIGGER ${trgName}
-AFTER INSERT OR UPDATE OR DELETE ON ${qn.full}
-FOR EACH ROW EXECUTE FUNCTION ${auditSchema}.${funcName}();`;
+AFTER INSERT OR UPDATE OR DELETE ON ${table}
+FOR EACH ROW EXECUTE FUNCTION ${funcName}();`;
 }
 
 export function describeMode(r: ResolvedTable): string {

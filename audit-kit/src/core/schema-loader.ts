@@ -1,8 +1,8 @@
 import pg from "pg";
-import type { QualifiedName, DbSchema } from "./types.js";
+import type { QualifiedName, DbSchema, ForeignKeyReference } from "./types.js";
 
 export async function loadSchema(
-  pool: pg.Pool,
+  pool: Pick<pg.Pool, "query">,
   tables: QualifiedName[]
 ): Promise<DbSchema> {
   if (tables.length === 0) {
@@ -91,22 +91,13 @@ export async function loadSchema(
     [schemas, tableNames]
   );
 
-  const fks = new Map<string, Map<string, string[]>>();
+  const fks = new Map<string, Map<string, ForeignKeyReference[]>>();
   for (const r of fkRes.rows) {
     const childFull = `${r.child_schema}.${r.child_table}`;
     const parentFull = `${r.parent_schema}.${r.parent_table}`;
 
     if (!fks.has(childFull)) fks.set(childFull, new Map());
     const childMap = fks.get(childFull)!;
-
-    if (childMap.has(parentFull)) {
-      throw new Error(
-        `Ambiguous relation: table "${childFull}" has more than one FK ` +
-          `to "${parentFull}". The audit cannot choose which one to use ` +
-          `for cluster_row_key resolution. Split the tables into different ` +
-          `clusters or remove the redundant FK.`
-      );
-    }
 
     const parentPk = pks.get(parentFull);
     if (parentPk) {
@@ -123,7 +114,11 @@ export async function loadSchema(
       }
     }
 
-    childMap.set(parentFull, r.fk_columns);
+    if (!childMap.has(parentFull)) childMap.set(parentFull, []);
+    childMap.get(parentFull)!.push({
+      name: r.constraint_name,
+      columns: r.fk_columns,
+    });
   }
 
   return { pks, fks };

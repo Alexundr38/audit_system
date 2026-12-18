@@ -25,12 +25,21 @@ if (!opts.databaseUrl) {
   process.exit(1);
 }
 
+const controller = new AbortController();
+const stop = () => controller.abort();
+process.once("SIGINT", stop);
+process.once("SIGTERM", stop);
+
 startAggregator({
   databaseUrl: opts.databaseUrl,
   intervalMs: Number(opts.interval),
   auditSchema: opts.auditSchema,
   once: opts.once,
+  signal: controller.signal,
 }).catch((err) => {
   console.error("Fatal:", err);
-  process.exit(1);
+  process.exitCode = 1;
+}).finally(() => {
+  process.removeListener("SIGINT", stop);
+  process.removeListener("SIGTERM", stop);
 });

@@ -16,7 +16,8 @@
 --       },
 --       ...
 --     ],
---     ...
+--     ...,
+--     "_is": {"user_id": 42, "information": "optional application note"}
 --   }
 --
 -- Multiple operations on the same row within one transaction are
@@ -25,11 +26,20 @@
 -- Fields that net out to no change (first_old == last_new) are dropped.
 -- ============================================================
 
-CREATE SCHEMA IF NOT EXISTS audit;
+CREATE SCHEMA IF NOT EXISTS __AUDIT_SCHEMA__;
 
-CREATE TABLE IF NOT EXISTS audit.audit_log_aggregated (
+CREATE TABLE IF NOT EXISTS __AUDIT_SCHEMA__.is_logs (
+    id              BIGSERIAL PRIMARY KEY,
+    transaction_id  BIGINT NOT NULL UNIQUE,
+    user_id         BIGINT,
+    "timestamp"     TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp(),
+    information     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS __AUDIT_SCHEMA__.audit_log_aggregated (
     id              BIGSERIAL PRIMARY KEY,
     transaction_id  BIGINT,                       -- database transaction id (atomic batch)
+    user_id         BIGINT,                       -- user id supplied by the application
     cluster_name    TEXT NOT NULL,                -- cluster name from audit-config.json
     cluster_row_key JSONB,                        -- PK of the level-1 entity
     "timestamp"     TIMESTAMPTZ NOT NULL,         -- moment of change (min per group)
@@ -37,34 +47,43 @@ CREATE TABLE IF NOT EXISTS audit.audit_log_aggregated (
     aggregated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+ALTER TABLE __AUDIT_SCHEMA__.audit_log_aggregated
+    ADD COLUMN IF NOT EXISTS user_id BIGINT;
+
 -- Grouping key: one aggregated row per (tx, cluster, entity).
 CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_log_aggregated_tx_cluster
-    ON audit.audit_log_aggregated (transaction_id, cluster_name, cluster_row_key);
+    ON __AUDIT_SCHEMA__.audit_log_aggregated (transaction_id, cluster_name, cluster_row_key);
 
 CREATE INDEX IF NOT EXISTS idx_audit_log_aggregated_tx
-    ON audit.audit_log_aggregated (transaction_id);
+    ON __AUDIT_SCHEMA__.audit_log_aggregated (transaction_id);
 CREATE INDEX IF NOT EXISTS idx_audit_log_aggregated_cluster
-    ON audit.audit_log_aggregated (cluster_name, cluster_row_key);
+    ON __AUDIT_SCHEMA__.audit_log_aggregated (cluster_name, cluster_row_key);
 CREATE INDEX IF NOT EXISTS idx_audit_log_aggregated_time
-    ON audit.audit_log_aggregated ("timestamp");
+    ON __AUDIT_SCHEMA__.audit_log_aggregated ("timestamp");
 CREATE INDEX IF NOT EXISTS idx_audit_log_aggregated_changes_gin
-    ON audit.audit_log_aggregated USING GIN (changes);
+    ON __AUDIT_SCHEMA__.audit_log_aggregated USING GIN (changes);
 
 -- ============================================================
 -- audit.aggregate_audit_log()
 -- Collapses audit_log by (transaction_id, cluster_name, cluster_row_key)
--- and deletes the processed rows. One call = one transaction.
+-- and clears processed raw rows and application context. One call = one transaction.
 -- Returns (aggregated, deleted) for logging.
 -- ============================================================
-CREATE OR REPLACE FUNCTION audit.aggregate_audit_log()
+CREATE OR REPLACE FUNCTION __AUDIT_SCHEMA__.aggregate_audit_log()
 RETURNS TABLE(aggregated BIGINT, deleted BIGINT)
 LANGUAGE plpgsql
-SET search_path = public, audit, pg_temp
+    SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_aggregated BIGINT;
     v_deleted    BIGINT;
 BEGIN
+    -- Serialize workers that aggregate the same audit schema. This also
+    -- makes NULL cluster keys safe on PostgreSQL versions before 15.
+    PERFORM pg_advisory_xact_lock(
+        hashtext('postgres-audit-kit'), hashtext('__AUDIT_SCHEMA__')
+    );
+
     WITH per_field AS (
         -- One row per (tx, cluster, cluster_key, table, row_key, column).
         -- operation_id grows monotonically per row-change within a
@@ -78,7 +97,7 @@ BEGIN
             al.column_name,
             (array_agg(al.old_value ORDER BY al.operation_id ASC))[1]  AS first_old_value,
             (array_agg(al.new_value ORDER BY al.operation_id DESC))[1] AS last_new_value
-        FROM audit.audit_log al
+        FROM __AUDIT_SCHEMA__.audit_log al
         WHERE al.transaction_id IS NOT NULL
         GROUP BY
             al.transaction_id, al.cluster_name, al.cluster_row_key,
@@ -128,7 +147,7 @@ BEGIN
             transaction_id, cluster_name, cluster_row_key,
             min("timestamp")                 AS timestamp,
             array_agg(DISTINCT operation_id) AS operation_ids
-        FROM audit.audit_log
+        FROM __AUDIT_SCHEMA__.audit_log
         WHERE transaction_id IS NOT NULL
         GROUP BY transaction_id, cluster_name, cluster_row_key
     ),
@@ -138,7 +157,8 @@ BEGIN
             g.cluster_name,
             g.cluster_row_key,
             g.timestamp,
-            COALESCE(c.changes, '{}'::jsonb) AS changes
+            COALESCE(c.changes, '{}'::jsonb) AS changes,
+            g.operation_ids
         FROM groups g
         LEFT JOIN changes_by_group c
                ON c.transaction_id  = g.transaction_id
@@ -146,22 +166,45 @@ BEGIN
               AND c.cluster_row_key IS NOT DISTINCT FROM g.cluster_row_key
     ),
     inserted AS (
-        INSERT INTO audit.audit_log_aggregated
-            (transaction_id, cluster_name, cluster_row_key, "timestamp", changes)
-        SELECT transaction_id, cluster_name, cluster_row_key, timestamp, changes
-        FROM built
+        INSERT INTO __AUDIT_SCHEMA__.audit_log_aggregated
+            (transaction_id, user_id, cluster_name, cluster_row_key, "timestamp", changes)
+        SELECT b.transaction_id, i.user_id, b.cluster_name, b.cluster_row_key, b.timestamp,
+               b.changes ||
+               CASE WHEN i.transaction_id IS NULL THEN '{}'::jsonb
+                    WHEN i.information IS NULL THEN
+                        jsonb_build_object('_is', jsonb_build_object('user_id', i.user_id))
+                    ELSE
+                        jsonb_build_object('_is', jsonb_build_object(
+                            'user_id', i.user_id, 'information', i.information
+                        ))
+               END
+        FROM built b
+        LEFT JOIN __AUDIT_SCHEMA__.is_logs i ON i.transaction_id = b.transaction_id
+        WHERE b.changes <> '{}'::jsonb
         ON CONFLICT (transaction_id, cluster_name, cluster_row_key) DO NOTHING
         RETURNING transaction_id, cluster_name, cluster_row_key
     ),
+    no_op_groups AS (
+        SELECT transaction_id, cluster_name, cluster_row_key, operation_ids
+        FROM built
+        WHERE changes = '{}'::jsonb
+    ),
+    processed_groups AS (
+        SELECT g.transaction_id, g.cluster_name, g.cluster_row_key, g.operation_ids
+        FROM groups g
+        JOIN inserted i
+          ON i.transaction_id = g.transaction_id
+         AND i.cluster_name = g.cluster_name
+         AND i.cluster_row_key IS NOT DISTINCT FROM g.cluster_row_key
+        UNION ALL
+        SELECT transaction_id, cluster_name, cluster_row_key, operation_ids
+        FROM no_op_groups
+    ),
     deleted AS (
-        DELETE FROM audit.audit_log
+        DELETE FROM __AUDIT_SCHEMA__.audit_log
         WHERE operation_id IN (
-            SELECT unnest(g.operation_ids)
-            FROM groups g
-            JOIN inserted i
-              ON i.transaction_id  = g.transaction_id
-             AND i.cluster_name    = g.cluster_name
-             AND i.cluster_row_key IS NOT DISTINCT FROM g.cluster_row_key
+            SELECT unnest(p.operation_ids)
+            FROM processed_groups p
         )
         RETURNING 1
     )
@@ -169,6 +212,15 @@ BEGIN
         (SELECT count(*) FROM inserted),
         (SELECT count(*) FROM deleted)
     INTO v_aggregated, v_deleted;
+
+    -- Read the remaining raw log after deletion so context stays available
+    -- for every transaction that still has pending rows.
+    DELETE FROM __AUDIT_SCHEMA__.is_logs i
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM __AUDIT_SCHEMA__.audit_log al
+        WHERE al.transaction_id = i.transaction_id
+    );
 
     RETURN QUERY SELECT v_aggregated, v_deleted;
 END;

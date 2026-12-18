@@ -1,11 +1,17 @@
 export interface TableRule {
   fields?: string[];
   exclude?: string[];
+  fk?: string;
   tables?: unknown;
 }
 
+export interface AuditExclusions {
+  fields?: string[];
+  tables?: string[];
+}
+
 export interface AuditConfig {
-  exclude?: string[];
+  exclude?: string[] | AuditExclusions;
   [clusterOrKey: string]: unknown;
 }
 
@@ -32,7 +38,12 @@ export interface ResolvedTable {
 
 export interface DbSchema {
   pks: Map<string, string[]>;
-  fks: Map<string, Map<string, string[]>>;
+  fks: Map<string, Map<string, ForeignKeyReference[]>>;
+}
+
+export interface ForeignKeyReference {
+  name: string;
+  columns: string[];
 }
 
 export interface SetupAuditOptions {
@@ -47,7 +58,17 @@ export interface AggregatorOptions {
   intervalMs?: number;
   auditSchema?: string;
   once?: boolean;
+  signal?: AbortSignal;
+  onError?: (error: unknown) => void;
 }
+
+export interface AuditSession {
+  /** Stops aggregation, removes this session's source-table triggers, and flushes pending audit rows. */
+  stop(): Promise<void>;
+}
+
+export type StartAuditOptions = SetupAuditOptions &
+  Pick<AggregatorOptions, "intervalMs" | "onError">;
 
 export interface AggregationResult {
   aggregated: number;
