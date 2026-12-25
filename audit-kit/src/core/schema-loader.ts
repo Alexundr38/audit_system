@@ -17,7 +17,6 @@ export async function loadSchema(
     schema_name: string;
     table_name: string;
     column_name: string;
-    position: number;
   }>(
     `
     WITH wanted AS (
@@ -27,8 +26,7 @@ export async function loadSchema(
     SELECT
       n.nspname::text AS schema_name,
       t.relname::text AS table_name,
-      a.attname::text AS column_name,
-      ord.n           AS position
+      a.attname::text AS column_name
     FROM pg_index i
     JOIN pg_class      t ON t.oid = i.indrelid
     JOIN pg_namespace  n ON n.oid = t.relnamespace

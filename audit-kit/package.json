@@ -1,32 +1,31 @@
 {
-  "name": "postgres-audit-kit",
-  "version": "1.0.0",
-  "description": "PostgreSQL audit logging toolkit with trigger-based change tracking",
+  "name": "relational-audit-kit",
+  "version": "1.1.1",
+  "description": "PostgreSQL audit logging toolkit for relational database tables",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "module-sync": "./dist/index.js"
     }
   },
   "bin": {
     "audit-setup": "./dist/cli/setup.js",
-    "audit-aggregate": "./dist/cli/aggregate.js"
+    "audit-aggregate": "./dist/cli/aggregate.js",
+    "audit-run": "./dist/cli/run.js"
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "copy-sql": "mkdir -p dist/sql && cp src/sql/*.sql dist/sql/",
-    "make-executable": "chmod +x dist/cli/*.js",
-    "build": "tsc && npm run copy-sql && npm run make-executable",
-    "prepublishOnly": "npm run build",
-    "test": "docker-compose up -d db && sleep 3 && npm run build && npm run test:setup && npm run test:aggregate",
-    "test:setup": "node dist/cli/setup.js --config ./test-config.json --database-url postgres://test:test@localhost:5432/test",
-    "test:aggregate": "timeout 5 node dist/cli/aggregate.js --database-url postgres://test:test@localhost:5432/test --interval 1000 || true"
+    "clean": "node scripts/clean.mjs",
+    "build": "tsc && node scripts/postbuild.mjs",
+    "prepack": "npm run clean && npm run build"
   },
   "keywords": [
     "postgresql",
@@ -37,16 +36,16 @@
     "database",
     "change-tracking"
   ],
-  "author": "",
+  "author": "Alexundr38",
   "license": "MIT",
   "dependencies": {
+    "@types/node": "^20.14.0",
+    "@types/pg": "^8.11.10",
     "commander": "^12.1.0",
     "dotenv": "^16.4.5",
     "pg": "^8.13.0"
   },
   "devDependencies": {
-    "@types/node": "^20.14.0",
-    "@types/pg": "^8.11.10",
     "typescript": "^5.6.0"
   },
   "engines": {

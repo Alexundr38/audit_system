@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { loadSchema } from "./schema-loader.js";
 import { buildTriggerFunction, buildTrigger, describeMode } from "./trigger-builder.js";
-import { assertSchemaName, renderAuditSql } from "./sql-template.js";
+import { assertSchemaName, qualifyAuditSchema, renderAuditSql } from "./sql-template.js";
+import { resolveUserIdType, updateUserIdColumns } from "./user-id.js";
 import {
   assertIdentifier,
   auditFunctionName,
@@ -120,7 +121,7 @@ function readClusters(
 ) {
   const clusters = [];
   for (const [name, value] of Object.entries(config)) {
-    if (name === "exclude") continue;
+    if (name === "exclude" || name === "user_id_type" || name === "user_id_ref") continue;
     assertIdentifier(name, "cluster name");
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new Error(`Cluster "${name}" must be an object`);
@@ -219,16 +220,6 @@ function collectTables(
   }
   fkKeys.forEach((k) => assertIdentifier(k, "FK column"));
 
-  if (fkKeys.length > 0 && parent) {
-    if (fkKeys.length !== parent.pkKeys.length) {
-      throw new Error(
-        `Table "${qn.full}": FK references ${fkKeys.length} columns, but the ` +
-          `parent "${parent.table.full}" PK has ${parent.pkKeys.length}. ` +
-          `Such a relation is not supported (FK must point to the whole PK).`
-      );
-    }
-  }
-
   const ownExclude = rule.exclude ?? [];
   ownExclude.forEach((k) => assertIdentifier(k, "exclude"));
 
@@ -321,6 +312,11 @@ export async function setupAudit(options: SetupAuditOptions): Promise<void> {
 
       console.log("Connected to PostgreSQL.");
 
+      const userIdType = await resolveUserIdType(client, config);
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('postgres-audit-kit'), hashtext($1))`,
+        [qualifyAuditSchema(auditSchema)]
+      );
       const schema = await loadSchema(client, tableNames);
       console.log(
         `Schema loaded: PK for ${schema.pks.size} tables, FK for ${schema.fks.size}`
@@ -338,10 +334,12 @@ export async function setupAudit(options: SetupAuditOptions): Promise<void> {
       const aggregateSqlPath = path.join(SQL_DIR, "aggregated-log.sql");
       const aggregateSql = renderAuditSql(
         fs.readFileSync(aggregateSqlPath, "utf8"),
-        auditSchema
+        auditSchema,
+        userIdType.sql
       );
       await client.query(auditSql);
       await client.query(aggregateSql);
+      await updateUserIdColumns(client, auditSchema, userIdType);
       console.log(`Audit schema and ${auditSchema}.audit_log table are ready.`);
 
       const tablesToRemove = new Map(globalExclude.tables);

@@ -12,6 +12,8 @@ export interface AuditExclusions {
 
 export interface AuditConfig {
   exclude?: string[] | AuditExclusions;
+  user_id_type?: string;
+  user_id_ref?: string;
   [clusterOrKey: string]: unknown;
 }
 

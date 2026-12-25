@@ -9,9 +9,15 @@ import { assertSchemaName, qualifyAuditSchema, renderAuditSql } from "./sql-temp
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SQL_DIR = path.resolve(__dirname, "../sql");
 const MAX_TIMER_MS = 2_147_483_647;
+export const DEFAULT_AGGREGATION_INTERVAL_MS = 60_000;
+
+export function assertAggregationInterval(intervalMs: number): void {
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > MAX_TIMER_MS) {
+    throw new Error(`intervalMs must be an integer between 1 and ${MAX_TIMER_MS}`);
+  }
+}
 
 async function ensureSchema(pool: Pick<pg.Pool, "query">, auditSchema: string): Promise<void> {
-  assertSchemaName(auditSchema);
   const sqlPath = path.join(SQL_DIR, "aggregated-log.sql");
   const sql = renderAuditSql(fs.readFileSync(sqlPath, "utf8"), auditSchema);
   await pool.query(sql);
@@ -33,10 +39,54 @@ export async function aggregateOnce(
   };
 }
 
+function createWorkerPool(databaseUrl: string, onError?: AggregatorOptions["onError"]) {
+  const pool = new pg.Pool({ connectionString: databaseUrl });
+  const reportError = (error: unknown) => {
+    if (onError) onError(error);
+    else console.error(`[${new Date().toISOString()}] Aggregation error:`, error);
+  };
+  pool.on("error", reportError);
+  return { pool, reportError };
+}
+
+async function aggregateAndLog(pool: pg.Pool, auditSchema: string): Promise<void> {
+  const { aggregated, deleted } = await aggregateOnce(pool, auditSchema);
+  if (aggregated > 0 || deleted > 0) {
+    console.log(`[${new Date().toISOString()}] aggregated=${aggregated} deleted=${deleted}`);
+  }
+}
+
+async function runPeriodicAggregation(
+  pool: pg.Pool,
+  auditSchema: string,
+  intervalMs: number,
+  reportError: (error: unknown) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  while (!signal?.aborted) {
+    const started = Date.now();
+    try {
+      await aggregateAndLog(pool, auditSchema);
+    } catch (error) {
+      if (signal?.aborted) break;
+      reportError(error);
+    }
+
+    const remaining = Math.max(0, intervalMs - (Date.now() - started));
+    if (remaining > 0) {
+      try {
+        await delay(remaining, undefined, { signal });
+      } catch (error) {
+        if (!(error instanceof Error && error.name === "AbortError")) throw error;
+      }
+    }
+  }
+}
+
 export async function startAggregator(options: AggregatorOptions): Promise<void> {
   const {
     databaseUrl,
-    intervalMs = 60_000,
+    intervalMs = DEFAULT_AGGREGATION_INTERVAL_MS,
     auditSchema = "audit",
     once = false,
     signal,
@@ -44,16 +94,8 @@ export async function startAggregator(options: AggregatorOptions): Promise<void>
   } = options;
 
   assertSchemaName(auditSchema);
-  if (!once && (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > MAX_TIMER_MS)) {
-    throw new Error(`intervalMs must be an integer between 1 and ${MAX_TIMER_MS}`);
-  }
-
-  const pool = new pg.Pool({ connectionString: databaseUrl });
-  const reportError = (error: unknown) => {
-    if (onError) onError(error);
-    else console.error(`[${new Date().toISOString()}] Aggregation error:`, error);
-  };
-  pool.on("error", reportError);
+  if (!once) assertAggregationInterval(intervalMs);
+  const { pool, reportError } = createWorkerPool(databaseUrl, onError);
 
   try {
     if (signal?.aborted) return;
@@ -61,39 +103,9 @@ export async function startAggregator(options: AggregatorOptions): Promise<void>
     console.log(`Aggregator started, interval ${once ? "once" : `${intervalMs} ms`}.`);
 
     if (once) {
-      const result = await aggregateOnce(pool, auditSchema);
-      if (result.aggregated > 0 || result.deleted > 0) {
-        console.log(
-          `[${new Date().toISOString()}] aggregated=${result.aggregated} deleted=${result.deleted}`
-        );
-      }
-      return;
-    }
-
-    while (!signal?.aborted) {
-      const started = Date.now();
-      try {
-        const result = await aggregateOnce(pool, auditSchema);
-        if (result.aggregated > 0 || result.deleted > 0) {
-          console.log(
-            `[${new Date().toISOString()}] aggregated=${result.aggregated} deleted=${result.deleted}`
-          );
-        }
-      } catch (error) {
-        if (signal?.aborted) break;
-        reportError(error);
-      }
-
-      const remaining = Math.max(0, intervalMs - (Date.now() - started));
-      if (signal && remaining > 0) {
-        try {
-          await delay(remaining, undefined, { signal });
-        } catch (error) {
-          if (!(error instanceof Error && error.name === "AbortError")) throw error;
-        }
-      } else if (remaining > 0) {
-        await delay(remaining);
-      }
+      await aggregateAndLog(pool, auditSchema);
+    } else {
+      await runPeriodicAggregation(pool, auditSchema, intervalMs, reportError, signal);
     }
   } finally {
     await pool.end();
@@ -102,56 +114,22 @@ export async function startAggregator(options: AggregatorOptions): Promise<void>
 
 /** Starts a continuous worker and returns immediately with a graceful stop handle. */
 export async function startAggregatorInBackground(
-  options: Omit<AggregatorOptions, "once" | "signal">
+  options: Omit<AggregatorOptions, "once" | "signal" | "intervalMs"> & { intervalMs: number }
 ): Promise<() => Promise<void>> {
-  const { databaseUrl, intervalMs = 60_000, auditSchema = "audit", onError } = options;
-
-  assertSchemaName(auditSchema);
-  if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > MAX_TIMER_MS) {
-    throw new Error(`intervalMs must be an integer between 1 and ${MAX_TIMER_MS}`);
-  }
-
-  const pool = new pg.Pool({ connectionString: databaseUrl });
-  const controller = new AbortController();
-  const reportError = (error: unknown) => {
-    if (onError) onError(error);
-    else console.error(`[${new Date().toISOString()}] Aggregation error:`, error);
-  };
-  pool.on("error", reportError);
+  const { databaseUrl, intervalMs, auditSchema = "audit", onError } = options;
+  const { pool, reportError } = createWorkerPool(databaseUrl, onError);
 
   try {
-    await ensureSchema(pool, auditSchema);
+    const client = await pool.connect();
+    client.release();
   } catch (error) {
     await pool.end();
     throw error;
   }
 
   console.log(`Aggregator started, interval ${intervalMs} ms.`);
-  const worker = (async () => {
-    while (!controller.signal.aborted) {
-      const started = Date.now();
-      try {
-        const result = await aggregateOnce(pool, auditSchema);
-        if (result.aggregated > 0 || result.deleted > 0) {
-          console.log(
-            `[${new Date().toISOString()}] aggregated=${result.aggregated} deleted=${result.deleted}`
-          );
-        }
-      } catch (error) {
-        if (controller.signal.aborted) break;
-        reportError(error);
-      }
-
-      const remaining = Math.max(0, intervalMs - (Date.now() - started));
-      if (remaining > 0) {
-        try {
-          await delay(remaining, undefined, { signal: controller.signal });
-        } catch (error) {
-          if (!(error instanceof Error && error.name === "AbortError")) throw error;
-        }
-      }
-    }
-  })();
+  const controller = new AbortController();
+  const worker = runPeriodicAggregation(pool, auditSchema, intervalMs, reportError, controller.signal);
 
   let stopPromise: Promise<void> | undefined;
   return () => {
@@ -160,12 +138,7 @@ export async function startAggregatorInBackground(
       stopPromise = (async () => {
         try {
           await worker;
-          const result = await aggregateOnce(pool, auditSchema);
-          if (result.aggregated > 0 || result.deleted > 0) {
-            console.log(
-              `[${new Date().toISOString()}] aggregated=${result.aggregated} deleted=${result.deleted}`
-            );
-          }
+          await aggregateAndLog(pool, auditSchema);
         } finally {
           await pool.end();
         }

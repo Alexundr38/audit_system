@@ -5,12 +5,11 @@ export function assertSchemaName(name: string, label = "audit schema"): void {
   assertIdentifier(name, label);
 }
 
-export function renderAuditSql(template: string, schema: string): string {
-  assertSchemaName(schema);
-  return template.replaceAll(
-    AUDIT_SCHEMA_TOKEN,
-    quoteIdentifier(schema, "audit schema")
-  );
+export function renderAuditSql(template: string, schema: string, userIdType = "bigint"): string {
+  const qualifiedSchema = qualifyAuditSchema(schema);
+  return template
+    .replaceAll(AUDIT_SCHEMA_TOKEN, () => qualifiedSchema)
+    .replaceAll("__AUDIT_USER_ID_TYPE__", () => userIdType);
 }
 
 export function qualifyAuditSchema(schema: string): string {

@@ -1,8 +1,8 @@
 export { setupAudit } from "./core/setup-audit.js";
-export { startAudit, stopAudit } from "./core/start-audit.js";
+export { startAudit, startSequelizeAudit, stopAudit } from "./core/start-audit.js";
 export { startAggregator, aggregateOnce } from "./core/aggregate-audit.js";
-export { createAuditContext } from "./core/audit-context.js";
-export type { AuditContextOptions, IsLogContext } from "./core/audit-context.js";
+export { createAuditContext, createSequelizeAudit } from "./core/audit-context.js";
+export type { AuditContext, AuditContextOptions, IsLogContext } from "./core/audit-context.js";
 export type {
   AuditConfig,
   AuditExclusions,

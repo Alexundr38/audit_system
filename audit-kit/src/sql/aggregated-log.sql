@@ -31,7 +31,7 @@ CREATE SCHEMA IF NOT EXISTS __AUDIT_SCHEMA__;
 CREATE TABLE IF NOT EXISTS __AUDIT_SCHEMA__.is_logs (
     id              BIGSERIAL PRIMARY KEY,
     transaction_id  BIGINT NOT NULL UNIQUE,
-    user_id         BIGINT,
+    user_id         __AUDIT_USER_ID_TYPE__,
     "timestamp"     TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp(),
     information     TEXT
 );
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS __AUDIT_SCHEMA__.is_logs (
 CREATE TABLE IF NOT EXISTS __AUDIT_SCHEMA__.audit_log_aggregated (
     id              BIGSERIAL PRIMARY KEY,
     transaction_id  BIGINT,                       -- database transaction id (atomic batch)
-    user_id         BIGINT,                       -- user id supplied by the application
+    user_id         __AUDIT_USER_ID_TYPE__,       -- user id supplied by the application
     cluster_name    TEXT NOT NULL,                -- cluster name from audit-config.json
     cluster_row_key JSONB,                        -- PK of the level-1 entity
     "timestamp"     TIMESTAMPTZ NOT NULL,         -- moment of change (min per group)
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS __AUDIT_SCHEMA__.audit_log_aggregated (
 );
 
 ALTER TABLE __AUDIT_SCHEMA__.audit_log_aggregated
-    ADD COLUMN IF NOT EXISTS user_id BIGINT;
+    ADD COLUMN IF NOT EXISTS user_id __AUDIT_USER_ID_TYPE__;
 
 -- Grouping key: one aggregated row per (tx, cluster, entity).
 CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_log_aggregated_tx_cluster
@@ -64,12 +64,12 @@ CREATE INDEX IF NOT EXISTS idx_audit_log_aggregated_changes_gin
     ON __AUDIT_SCHEMA__.audit_log_aggregated USING GIN (changes);
 
 -- ============================================================
--- audit.aggregate_audit_log()
+-- audit.aggregate_audit_log(bigint) and audit.aggregate_audit_log()
 -- Collapses audit_log by (transaction_id, cluster_name, cluster_row_key)
 -- and clears processed raw rows and application context. One call = one transaction.
 -- Returns (aggregated, deleted) for logging.
 -- ============================================================
-CREATE OR REPLACE FUNCTION __AUDIT_SCHEMA__.aggregate_audit_log()
+CREATE OR REPLACE FUNCTION __AUDIT_SCHEMA__.aggregate_audit_log(p_transaction_id BIGINT)
 RETURNS TABLE(aggregated BIGINT, deleted BIGINT)
 LANGUAGE plpgsql
     SET search_path = pg_catalog, pg_temp
@@ -78,12 +78,18 @@ DECLARE
     v_aggregated BIGINT;
     v_deleted    BIGINT;
 BEGIN
-    -- Serialize workers that aggregate the same audit schema. This also
-    -- makes NULL cluster keys safe on PostgreSQL versions before 15.
-    PERFORM pg_advisory_xact_lock(
-        hashtext('postgres-audit-kit'), hashtext('__AUDIT_SCHEMA__')
-    );
+    IF p_transaction_id IS NULL THEN
+        -- Background workers can see the same committed rows.
+        PERFORM pg_advisory_xact_lock(
+            hashtext('postgres-audit-kit'), hashtext('__AUDIT_SCHEMA__')
+        );
+    ELSIF p_transaction_id IS DISTINCT FROM pg_current_xact_id_if_assigned()::text::bigint THEN
+        RAISE EXCEPTION 'Scoped audit aggregation requires the current transaction';
+    END IF;
 
+    -- Replan with the actual transaction ID so a scoped call can use the
+    -- transaction_id index even after repeated calls with a long-lived client.
+    EXECUTE $aggregate$
     WITH per_field AS (
         -- One row per (tx, cluster, cluster_key, table, row_key, column).
         -- operation_id grows monotonically per row-change within a
@@ -99,6 +105,7 @@ BEGIN
             (array_agg(al.new_value ORDER BY al.operation_id DESC))[1] AS last_new_value
         FROM __AUDIT_SCHEMA__.audit_log al
         WHERE al.transaction_id IS NOT NULL
+          AND ($1 IS NULL OR al.transaction_id = $1)
         GROUP BY
             al.transaction_id, al.cluster_name, al.cluster_row_key,
             al.table_name, al.row_key, al.column_name
@@ -149,6 +156,7 @@ BEGIN
             array_agg(DISTINCT operation_id) AS operation_ids
         FROM __AUDIT_SCHEMA__.audit_log
         WHERE transaction_id IS NOT NULL
+          AND ($1 IS NULL OR transaction_id = $1)
         GROUP BY transaction_id, cluster_name, cluster_row_key
     ),
     built AS (
@@ -206,22 +214,42 @@ BEGIN
             SELECT unnest(p.operation_ids)
             FROM processed_groups p
         )
+        AND ($1 IS NULL OR transaction_id = $1)
         RETURNING 1
     )
     SELECT
         (SELECT count(*) FROM inserted),
         (SELECT count(*) FROM deleted)
-    INTO v_aggregated, v_deleted;
+    $aggregate$ INTO v_aggregated, v_deleted USING p_transaction_id;
+
+    IF p_transaction_id IS NOT NULL AND EXISTS (
+        SELECT 1
+        FROM __AUDIT_SCHEMA__.audit_log
+        WHERE transaction_id = p_transaction_id
+    ) THEN
+        RAISE EXCEPTION 'Unprocessed audit rows for the current transaction: apply changes after the final write';
+    END IF;
 
     -- Read the remaining raw log after deletion so context stays available
     -- for every transaction that still has pending rows.
+    EXECUTE $cleanup$
     DELETE FROM __AUDIT_SCHEMA__.is_logs i
-    WHERE NOT EXISTS (
+    WHERE ($1 IS NULL OR i.transaction_id = $1)
+      AND NOT EXISTS (
         SELECT 1
         FROM __AUDIT_SCHEMA__.audit_log al
         WHERE al.transaction_id = i.transaction_id
-    );
+    )
+    $cleanup$ USING p_transaction_id;
 
     RETURN QUERY SELECT v_aggregated, v_deleted;
 END;
+$$;
+
+CREATE OR REPLACE FUNCTION __AUDIT_SCHEMA__.aggregate_audit_log()
+RETURNS TABLE(aggregated BIGINT, deleted BIGINT)
+LANGUAGE sql
+    SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT * FROM __AUDIT_SCHEMA__.aggregate_audit_log(NULL::bigint)
 $$;

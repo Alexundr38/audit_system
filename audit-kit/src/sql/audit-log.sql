@@ -23,20 +23,6 @@ CREATE TABLE IF NOT EXISTS __AUDIT_SCHEMA__.audit_log (
     new_value       TEXT
 );
 
--- Preserve old operation values on upgraded databases while allowing new
--- trigger functions to omit this legacy column.
-DO $$
-BEGIN
-    IF EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = '__AUDIT_SCHEMA__.audit_log'::regclass
-          AND attname = 'operation'
-          AND NOT attisdropped
-    ) THEN
-        ALTER TABLE __AUDIT_SCHEMA__.audit_log ALTER COLUMN operation DROP NOT NULL;
-    END IF;
-END$$;
-
 CREATE INDEX IF NOT EXISTS idx_audit_log_table_time
     ON __AUDIT_SCHEMA__.audit_log (table_name, "timestamp");
 CREATE INDEX IF NOT EXISTS idx_audit_log_operation_id

@@ -33,9 +33,6 @@ function buildRowKeyExpr(
 function buildClusterRowKeySQL(chain: ChainLink[]): string {
   if (chain.length === 1) return "row_key";
 
-  const isComplete = chain.slice(1).every((link) => link.fkKeys.length > 0);
-  if (!isComplete) return "NULL::jsonb";
-
   const l1 = chain[0];
   const clusterKeyExpr = `jsonb_build_object(${l1.pkKeys
     .map((k) => `${quoteLiteral(k)}, ${columnIdentifier(l1.table, k)}`)
